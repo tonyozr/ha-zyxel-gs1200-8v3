@@ -27,10 +27,11 @@ class Base(CoordinatorEntity):
     @property
     def extra_state_attributes(self):
         d = self.coordinator.data
-        attrs = {"last_observed": self.coordinator.observed_at} if not self.coordinator.periodic else {}
+        field = "pvid" if self.key == "profile" else self.key
+        attrs = {"last_observed": self.coordinator.observations.get(field)}
         if self.key in ("pvid", "profile") and "pvid" in d:
             return {**attrs, "tagged": members(d, self.port, 2), "untagged": members(d, self.port, 3),
-                    "pvid": d["pvid"][self.port], "admin_enabled": bool(d["enabled"][self.port])}
+                    "pvid": d["pvid"][self.port], "admin_enabled": d.get("enabled", {}).get(self.port) == 1 if "enabled" in d else None}
         return attrs or None
 
     async def set_value(self, value):

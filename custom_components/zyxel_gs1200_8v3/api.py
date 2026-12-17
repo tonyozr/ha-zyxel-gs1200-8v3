@@ -1,5 +1,6 @@
 """Local GS1200-8v3 web protocol. Serialize whole transactions in HA."""
 import asyncio
+import time
 import errno
 import logging
 import hashlib
@@ -142,6 +143,17 @@ class Client:
     async def request(self, path, body=None, plain=False):
         self.stage = path.split("?")[0]
         # Give the embedded HTTPS listener time to release the previous socket.
+        start = time.monotonic()
+        try:
+            return await self._paced_request(path, body, plain)
+        finally:
+            elapsed = time.monotonic() - start
+            logging.getLogger(__name__).log(
+                logging.WARNING if elapsed >= 3 else logging.DEBUG,
+                "Switch request %s took %.2fs", self.stage, elapsed,
+            )
+
+    async def _paced_request(self, path, body, plain):
         for delay in (0.12, 0.6, 1.5):
             await asyncio.sleep(delay)
             try:
@@ -263,8 +275,32 @@ class Client:
                     trunk=sum(1 << (p-1) for p in PORTS if trunk[p]) if trunk else None,
                     vlan_enabled=not bool(re.search(r"\bvlanState\s*=\s*0\b", page)))
 
-    async def read(self):
-        d = await self.network()
+    async def read(self, key=None):
+        """Read all pages for refresh, or just the live inputs for one change."""
+        d = {"identity": self.identity}
+        if key in (None, "profile", "create", "delete", "igmp", "drop", "router"):
+            d.update(await self.network())
+        if key in (None, "profile", "enabled", "speed", "flow", "storm", "loop", "pps"):
+            d.update(await self.port_state())
+        pages = {
+            "portStatus.xml": (),
+            "zadvenced_set_modify.html": ("ingress", "egress"),
+            "zManagement.html": ("led", "eee"),
+            "zIGMP_Snooping.html": ("igmp", "drop", "router"),
+        }
+        for path, keys in pages.items():
+            if key is not None and key not in keys:
+                continue
+            if key is None:
+                with suppress(Error, ValueError, aiohttp.ClientError, TimeoutError):
+                    await self.read_page(path, d)
+            else:
+                await self.read_page(path, d)
+                check(key in d, "Setting missing from firmware response")
+        return d
+
+    async def port_state(self):
+        d = {}
         page = await self.request("zPort.html")
         check(re.search(r"""\bmax_port_num\s*=\s*['"]?8\b""", page),
               "Missing eight-port configuration. Check session and firmware.")
@@ -276,32 +312,33 @@ class Client:
                              ("storm", r"sc_en\s*=\s*(\d+)"), ("pps", r"pps\s*=\s*(\d+)")]:
             if m := re.search(pattern, page):
                 d[key] = int(m[1])
-        for path in ["portStatus.xml", "zadvenced_set_modify.html",
-                     "zManagement.html", "zIGMP_Snooping.html"]:
-            with suppress(Error, ValueError, aiohttp.ClientError, TimeoutError):
-                page = await self.request(path)
-                if path == "portStatus.xml":
-                    m = re.search(r'portStatus\s*=\s*"([^"]+)"', page)
-                    if m:
-                        link, rate = [array("a=["+x+"]", "a") for x in m[1].split("&")[:2]]
-                        d["link"] = {p: {1: 10, 2: 100, 3: 1000}.get(rate[p])
-                                     if link[p] else 0 for p in PORTS}
-                elif path.startswith("zadv"):
-                    for k in ("ingress", "egress"):
-                        d[k] = {p: v*32 for p, v in array(page, k).items()}
-                elif path.startswith("zMan"):
-                    for k, pat in [("led", r"led_eco\s*=\s*(\d+)"),
-                                   ("eee", r"eeeinfo_ds\s*=\s*\{[^}]*enable_bit\s*:\s*(0x[\da-fA-F]+|\d+)"),
-                                   ("snmp", r"snmpv2\s*:\s*(\d+)")]:
-                        if m := re.search(pat, page):
-                            d[k] = int(bool(int(m[1], 0)))
-                else:
-                    for k, field in [("igmp", "state"), ("drop", "umcdropState"), ("router", "rstic")]:
-                        if m := re.search(r"igmp_ds\s*=\s*\{[^}]*\b"+field+r"\s*:\s*(\d+)", page):
-                            d[k] = int(m[1])
         return d
 
+    async def read_page(self, path, d):
+        page = await self.request(path)
+        if path == "portStatus.xml":
+            m = re.search(r'portStatus\s*=\s*"([^"]+)"', page)
+            if m:
+                link, rate = [array("a=["+x+"]", "a") for x in m[1].split("&")[:2]]
+                d["link"] = {p: {1: 10, 2: 100, 3: 1000}.get(rate[p])
+                             if link[p] else 0 for p in PORTS}
+        elif path.startswith("zadv"):
+            for k in ("ingress", "egress"):
+                d[k] = {p: v*32 for p, v in array(page, k).items()}
+        elif path.startswith("zMan"):
+            for k, pat in [("led", r"led_eco\s*=\s*(\d+)"),
+                           ("eee", r"eeeinfo_ds\s*=\s*\{[^}]*enable_bit\s*:\s*(0x[\da-fA-F]+|\d+)"),
+                           ("snmp", r"snmpv2\s*:\s*(\d+)")]:
+                if m := re.search(pat, page):
+                    d[k] = int(bool(int(m[1], 0)))
+        else:
+            for k, field in [("igmp", "state"), ("drop", "umcdropState"), ("router", "rstic")]:
+                if m := re.search(r"igmp_ds\s*=\s*\{[^}]*\b"+field+r"\s*:\s*(\d+)", page):
+                    d[k] = int(m[1])
+
     async def ethernet(self, d, p, k, v):
+        if d[k][p] == v:
+            return
         values = {key: d[key].copy() for key in ("enabled", "flow", "speed")}
         values[k][p] = v
         def mask(key):
@@ -404,9 +441,11 @@ class Client:
             await self.request(f"zigmpSnooping.cgi?{param}={value}&trunkBitMap=0")
         else:
             raise Error("Unsupported setting")
-        after = await self.read()
-        if key not in ("profile", "create", "delete"):
-            check((after[key][p] if p else after[key]) == value, "Write not confirmed")
+        # These helpers already verified the changed state on the switch.
+        if key in ("profile", "create", "delete", "enabled", "flow", "speed"):
+            return d
+        after = await self.read(key)
+        check((after[key][p] if p else after[key]) == value, "Write not confirmed")
         return after
 
 

@@ -40,6 +40,7 @@ class Coordinator(DataUpdateCoordinator):
         self.periodic = entry.options.get("update_periodically", False)
         self.store = snapshot_store(hass, entry)
         self.observed_at = None
+        self.observations = {}
         super().__init__(hass, logging.getLogger(__name__), name=DOMAIN,
                          config_entry=entry, update_interval=timedelta(seconds=90) if self.periodic else None)
         self.cfg = {**entry.data, **entry.options}
@@ -48,8 +49,11 @@ class Coordinator(DataUpdateCoordinator):
         self.native = int(self.cfg.get("native", 1))
         self.tags = {int(i) for i in self.cfg.get("tags", "").split(",") if i.strip()}
 
-    async def remember(self, data):
+    def mark_observed(self, fields):
         self.observed_at = datetime.now(timezone.utc).isoformat()
+        self.observations.update(dict.fromkeys(fields, self.observed_at))
+
+    async def remember(self, data):
         # Persist only parsed readings. Never store client credentials or cookies.
         try:
             saved = {
@@ -57,7 +61,7 @@ class Coordinator(DataUpdateCoordinator):
                 for k, value in data.items() if k != "identity"
             }
             saved["identity"] = {"firmwareStr": data.get("identity", {}).get("firmwareStr")}
-            await self.store.async_save({"data": saved, "time": self.observed_at})
+            await self.store.async_save({"data": saved, "time": self.observed_at, "observations": self.observations.copy()})
         except Exception:
             logging.getLogger(__name__).exception("Could not save local state")
 
@@ -66,6 +70,7 @@ class Coordinator(DataUpdateCoordinator):
             async with self.lock:
                 async with self.client.session():
                     data = await self.client.read()
+                self.mark_observed(data)
                 await self.remember(data)
                 return data
         except ERRORS as exc:
@@ -78,6 +83,7 @@ class Coordinator(DataUpdateCoordinator):
                         detail, snapshot["time"],
                     )
                     self.observed_at = snapshot["time"]
+                    self.observations = snapshot.get("observations", dict.fromkeys(snapshot["data"], self.observed_at))
                     return restore(snapshot)
             raise UpdateFailed(detail) from exc
 
@@ -85,15 +91,22 @@ class Coordinator(DataUpdateCoordinator):
         async with self.lock:
             try:
                 async with self.client.session():
-                    current = await self.client.read()
-                    data = await self.client.change(current, key, value, port)
+                    current = await self.client.read(key)
+                    verified = await self.client.change(current, key, value, port)
+                    # Only merge previously observed fields after the live write.
+                    data = {**(self.data or {}), **verified}
+                    if port and key in ("profile", "enabled", "speed") and "link" in data:
+                        # Negotiation can take seconds. Never claim a stale link speed.
+                        data["link"] = {**data["link"], port: None if data["enabled"][port] else 0}
+                    self.mark_observed(verified)
+                    self.async_set_updated_data(data)
                 await self.remember(data)
-                self.async_set_updated_data(data)
             except ERRORS as exc:
                 detail = explain(exc, self.client.stage)
                 if not self.periodic:
                     # A failed write can be partial. Keep controls usable for recovery.
                     self.observed_at = None
+                    self.observations.clear()
                     self.async_set_updated_data(restore(None))
                     await self.store.async_remove()
                 else:

@@ -73,6 +73,18 @@ class Policy(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(after.observed_at)
         after.client.session.assert_called_once()
 
+    async def test_partial_read_preserves_other_values_and_times(self):
+        c = self.coordinator()
+        c.data = {"identity": {}, "led": 1, "link": {3: 1000, 4: 100}}
+        c.observations = {"led": "earlier"}
+        c.client.change.return_value = {"enabled": {3: 0}}
+        await c.write("enabled", 0, 3)
+        c.client.read.assert_awaited_once_with("enabled")
+        self.assertEqual(c.data["led"], 1)
+        self.assertEqual(c.observations["led"], "earlier")
+        self.assertEqual(c.data["link"], {3: 0, 4: 100})
+        self.assertIsNotNone(c.observations["enabled"])
+
     async def test_failed_write_does_not_poll(self):
         c = self.coordinator()
         c.client.change.side_effect = TimeoutError()

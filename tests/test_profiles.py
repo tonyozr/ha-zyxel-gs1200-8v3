@@ -12,6 +12,7 @@ class Device(api.Client):
     def __init__(self):
         super().__init__({"host":"example.invalid", "password":"", "ports":["8"]}, None)
         self.calls = []
+        self.pages = []
         self.rows = {1:[1, 0, 510], 20:[2, 2, 0], 30:[3, 2, 0]}
         self.pvid = [1]*8
         self.enabled = 255
@@ -20,6 +21,7 @@ class Device(api.Client):
 
     async def request(self, path, body=None, plain=False):
         name, _, query = path.partition("?")
+        self.pages.append(name)
         if name == "zVLAN_1Q_List.html":
             return f"var pvids={self.pvid}; _trunk_info:[0,0,0,0,0,0,0,0]; mgmt_vlan:['1']; var vlanState=1;"
         if name == "vlanEntry.xml":
@@ -51,6 +53,25 @@ class Device(api.Client):
 
 
 class Profiles(unittest.IsolatedAsyncioTestCase):
+    async def test_port_write_reads_only_port_page(self):
+        c = Device()
+        after = await c.change(await c.read("enabled"), "enabled", 0, 8)
+        self.assertEqual(after["enabled"][8], 0)
+        self.assertEqual(c.pages, ["zPort.html", "zport_setting.cgi", "zPort.html"])
+        c.pages.clear()
+        await c.change(await c.read("enabled"), "enabled", 0, 8)
+        self.assertEqual(c.pages, ["zPort.html"])
+
+    async def test_profile_skips_diagnostics_but_verifies_membership(self):
+        c = Device()
+        c.rows[20][1] |= 1 << 8
+        after = await c.change(await c.read("profile"), "profile", (20, set()), 8)
+        self.assertTrue(api.matches(after, 8, 20, set()))
+        self.assertTrue(c.enabled & 128)
+        self.assertEqual(len(c.pages), 16)
+        self.assertFalse({"portStatus.xml", "zManagement.html", "zadvenced_set_modify.html",
+                          "zIGMP_Snooping.html"}.intersection(c.pages))
+
     async def test_roundtrip(self):
         c = Device()
         for v, tags in [(1,{20,30}), (20,set()), (30,set()), (1,{20,30})]:

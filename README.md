@@ -2,7 +2,7 @@
 
 Manage Ethernet ports and VLAN profiles on the eight-port, non-PoE Zyxel GS1200-8v3 over local HTTPS.
 
-**Experimental.** A standalone diagnostic verified login, port and VLAN reads, and logout on a GS1200-8v3 running V1.00(ACPT.2)C0. Version 0.1.2 opens a fresh HTTPS connection for every request while preserving session cookies. Home Assistant setup and writes still need hardware testing. Back up your switch configuration and keep a separate management port available before enabling writes.
+**Experimental.** A standalone diagnostic verified login, port and VLAN reads, and logout on a GS1200-8v3 running V1.00(ACPT.2)C0. Version 0.1.2 opens a fresh HTTPS connection for every request while preserving session cookies. Test changes on a spare port first. Back up your switch configuration and keep a separate management port available before enabling writes.
 
 ## Install with HACS
 
@@ -20,6 +20,10 @@ HTTPS certificate verification is enabled by default. For a self-signed certific
 **Update periodically (every 90 seconds)** is off by default, including after an upgrade. Enable it under **Configure** to poll the switch. This replaces the previous connection setting.
 
 The integration reads the switch once during setup, startup or reload. With periodic updates off, no recurring timer is scheduled. For a one-time update, open the device page and press **Refresh now**. This works even when no ports are writable. It reads all ports in one session and leaves the polling setting unchanged. Changes always use live settings and include verification and logout.
+
+Writes read only the settings involved and publish verified changes before logout. Unrelated readings retain their previous timestamps. After enabling a port or changing its speed or VLAN profile, the link speed may show Unknown until the next refresh. Press **Refresh now** after the link has negotiated to get a new reading.
+
+Requests taking at least three seconds produce a warning with the endpoint and duration. Debug logging includes shorter requests as well.
 
 Readings can become stale between updates. Check the `last_observed` attribute for the snapshot time. If the initial read fails with polling off, the integration can restore previously saved readings. A failed write clears the snapshot because the switch may have applied part of the change.
 

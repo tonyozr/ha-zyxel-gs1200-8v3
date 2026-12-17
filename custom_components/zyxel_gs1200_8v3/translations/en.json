@@ -12,7 +12,7 @@
       }
     },
     "error": {
-      "cannot_connect": "Check TLS, password, model and other web sessions.",
+      "setup_failed": "Setup failed at {detail}",
       "invalid_host": "Host / IP"
     },
     "abort": {

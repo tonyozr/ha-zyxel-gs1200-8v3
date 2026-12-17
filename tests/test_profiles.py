@@ -98,3 +98,55 @@ class Profiles(unittest.IsolatedAsyncioTestCase):
     def test_bad_mask(self):
         with self.assertRaises(api.Error):
             api.table("1,1,1,0,0,512;")
+
+
+class Login(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        self.answer = 'var allow = 1;'
+        self.paths = []
+
+        async def handler(request):
+            self.paths.append(request.path)
+            if request.path == "/logon.cgi":
+                self.assertTrue(request.headers["Referer"].endswith("/zlogin.html"))
+                return web.Response(text=self.answer, headers={"Set-Cookie":"Cookies=test=; Path=/"})
+            if request.path == "/zindex.html":
+                self.assertEqual(request.headers.get("Cookie"), "Cookies=test=")
+                return web.Response(text="GS1200-8 v3")
+            if request.path == "/zlogout.cgi":
+                self.assertEqual(await request.text(), "Cookies=test=\r\n")
+            return web.Response(text="")
+
+        app = web.Application()
+        app.router.add_route("*", "/{path}", handler)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        self.client = api.Client({"host":"example.invalid", "password":"test"}, api.tls(True))
+        self.client.base = str(server.make_url("/"))
+
+    async def test_stage_after_logout(self):
+        with self.assertRaisesRegex(api.Error, "Missing pvids"):
+            async with self.client.session():
+                await self.client.network()
+        self.assertEqual(self.paths[-1], "/zlogout.cgi")
+        self.assertEqual(self.client.stage, "zVLAN_1Q_List.html")
+
+    async def test_denial_reasons(self):
+        for code, msg in [(1, "password"), (2, "Another session")]:
+            self.answer = f'var allow=0; var errType="{code}";'
+            with self.assertRaisesRegex(api.Error, msg):
+                async with self.client.session():
+                    self.fail("Denied session accepted")
+        self.assertNotIn("/zlogout.cgi", self.paths)
+
+    def test_sanitized_errors(self):
+        import socket
+        import ssl
+        for err, hint in [(socket.gaierror, "DNS"), (ssl.SSLError, "TLS"),
+                          (TimeoutError, "Timeout"), (ValueError, "firmware")]:
+            msg = api.explain(err("secret"), "zlogin.html")
+            self.assertIn(hint, msg)
+            self.assertNotIn("secret", msg)

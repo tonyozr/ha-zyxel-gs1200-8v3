@@ -1,5 +1,6 @@
 """Local GS1200-8v3 web protocol. Serialize whole transactions in HA."""
 import hashlib
+import socket
 import re
 import ssl
 from contextlib import asynccontextmanager, suppress
@@ -18,6 +19,29 @@ class Error(Exception):
 def check(ok, msg="Unsupported firmware response"):
     if not ok:
         raise Error(msg)
+
+
+def explain(exc, stage):
+    """Report only local labels, never raw response bodies, URLs or credentials."""
+    if isinstance(exc, Error):
+        reason = str(exc)
+    elif isinstance(exc, (aiohttp.ClientConnectorCertificateError, ssl.SSLCertVerificationError)):
+        reason = "HTTPS certificate verification failed. Check the hostname and CA."
+    elif isinstance(exc, (aiohttp.ClientSSLError, ssl.SSLError)):
+        reason = "TLS handshake failed. Check HTTPS port and firmware TLS support."
+    elif isinstance(exc, TimeoutError):
+        reason = "Timeout. Check routing and firewall access from Home Assistant."
+    elif isinstance(getattr(exc, "os_error", exc), socket.gaierror):
+        reason = "DNS lookup failed in Home Assistant. Try the switch IP address."
+    elif isinstance(exc, (aiohttp.ServerDisconnectedError, ConnectionResetError)):
+        reason = "The switch closed the connection."
+    elif isinstance(exc, (aiohttp.ClientConnectorError, OSError)):
+        reason = "Cannot open the HTTPS connection from Home Assistant."
+    elif isinstance(exc, (ValueError, KeyError)):
+        reason = "Unexpected firmware data or invalid host/port."
+    else:
+        reason = type(exc).__name__
+    return f"{stage}: {reason}"
 
 
 def tls(verify):
@@ -99,6 +123,7 @@ def vlan_request(data, vid, port, mode):
 
 class Client:
     def __init__(self, cfg, context):
+        self.stage = "HTTPS"
         self.base = "https://" + cfg["host"] + "/"
         self.context = context
         self.password = cfg["password"]
@@ -106,7 +131,11 @@ class Client:
         self.system = cfg.get("system", False)
 
     async def request(self, path, body=None, plain=False):
-        headers = {"Origin": self.base[:-1], "Referer": self.base + "zindex.html"}
+        self.stage = path.split("?")[0]
+        headers = {"Origin": self.base[:-1], "Accept-Encoding": "gzip, deflate"}
+        if path != "zlogin.html":
+            ref = {"logon.cgi": "zlogin.html", "zindex.html": "logon.cgi"}
+            headers["Referer"] = self.base + ref.get(path, "zindex.html")
         if self.token:
             headers["Cookie"] = "Cookies=" + self.token
         if plain:
@@ -115,7 +144,11 @@ class Client:
                 self.base + path, data=body, headers=headers,
                 allow_redirects=False, ssl=self.context) as response:
             check(response.status in (200, 302), f"HTTP {response.status}")
-            if "Cookies" in response.cookies:
+            for header in response.headers.getall("Set-Cookie", []):
+                match = re.match(r"\s*Cookies=([^;\r\n]+)", header)
+                if match:
+                    self.token = match[1].strip().strip('"')
+            if not self.token and "Cookies" in response.cookies:
                 self.token = response.cookies["Cookies"].value
             return await response.text(errors="replace")
 
@@ -126,22 +159,44 @@ class Client:
                 timeout=aiohttp.ClientTimeout(total=12)) as self.http:
             login = await self.request("zlogin.html")
             digest = hashlib.sha256(self.password.encode()).hexdigest()
-            result = await self.request("logon.cgi", {"password": digest})
-            check(not re.search(r"\ballow\s*=\s*0", result) and self.token,
-                  "Login failed. Close other web sessions and check password.")
+            try:
+                result = await self.request("logon.cgi", {"password": digest})
+            except (aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError, ConnectionResetError):
+                # Some firmware closes the POST early. Verify once, never replay a login.
+                result = ""
+            if re.search(r"""\ballow\s*=\s*['"]?0\b""", result):
+                pattern = r"""\berrType\s*=\s*['"]?(\d+)"""
+                code = re.search(pattern, result)
+                if not code or code[1] == "0":
+                    code = re.search(pattern, await self.request("zlogin.html"))
+                self.stage = "logon.cgi"
+                if code and code[1] == "1":
+                    raise Error("The switch rejected the password.")
+                if code and code[1] == "2":
+                    raise Error("Another session is active. Log out or wait for expiry.")
+                raise Error("The switch denied login.")
             try:
                 index = await self.request("zindex.html")
-                check("GS1200-8v3" in index, "Expected GS1200-8v3. Check login/session.")
+                check(self.token, "No session cookie after login.")
+                check(not re.search(r"\ballow\s*=\s*0\b", index), "Session not accepted.")
+                check(re.search(r"\bGS1200-8\s*v3\b", index, re.I)
+                      or ("zPort.html" in index and re.search(r"\bGS1200-8\s*v3\b", login, re.I)),
+                      "Cannot confirm GS1200-8v3 model or authenticated index.")
                 self.identity = dict(re.findall(r'(\w+Str)\s*:\s*\[\s*"([^"]*)"', login))
                 yield self
             finally:
-                with suppress(Error, aiohttp.ClientError, TimeoutError):
-                    await self.request("zlogout.cgi", "Cookies=" + self.token + "\r\n", True)
+                stage = self.stage
+                if self.token:
+                    with suppress(Error, aiohttp.ClientError, TimeoutError, OSError):
+                        await self.request("zlogout.cgi", "Cookies=" + self.token + "\r\n", True)
+                self.stage = stage
 
     async def network(self):
         page = await self.request("zVLAN_1Q_List.html")
         pvid = array(page, "pvids")
-        trunk = array(page, "_trunk_info") if "_trunk_info" in page else None
+        trunk = None
+        with suppress(Error, ValueError):
+            trunk = array(page, "_trunk_info")
         mgmt = re.search(r"""mgmt_vlan\s*:\s*\[\s*['"]?(\d+)""", page)
         return dict(vlans=table(await self.request("vlanEntry.xml")), pvid=pvid,
                     management=int(mgmt[1]) if mgmt else None,
@@ -151,11 +206,12 @@ class Client:
     async def read(self):
         d = await self.network()
         page = await self.request("zPort.html")
-        check(re.search(r"\bmax_port_num\s*=\s*8\b", page))
+        check(re.search(r"""\bmax_port_num\s*=\s*['"]?8\b""", page),
+              "Missing eight-port configuration. Check session and firmware.")
         d.update(enabled=array(page, "state"), flow=array(page, "fc_cfg"),
                  speed=array(page, "spd_cfg"), identity=self.identity)
         check(all(d["enabled"][p] in (0, 1) and d["flow"][p] in (0, 1)
-                  and d["speed"][p] in range(6) for p in PORTS))
+                  and d["speed"][p] in range(6) for p in PORTS), "Unexpected port flags or speed codes")
         for key, pattern in [("loop", r"lpEn\s*=\s*\[\s*(\d+)"),
                              ("storm", r"sc_en\s*=\s*(\d+)"), ("pps", r"pps\s*=\s*(\d+)")]:
             if m := re.search(pattern, page):

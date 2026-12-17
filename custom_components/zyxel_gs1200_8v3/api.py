@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, suppress
 from urllib.parse import urlencode
 
 import aiohttp
+from yarl import URL
 
 PORTS = range(1, 9)
 SPEED = ["Auto", "1000 Full", "100 Auto", "100 Full", "10 Auto", "10 Full"]
@@ -130,43 +131,67 @@ class Client:
         self.allowed = set(map(int, cfg.get("ports", [])))
         self.system = cfg.get("system", False)
 
+    def cookie_header(self, path):
+        # The switch needs verbatim values. Restrict them to the current session and URL.
+        jar = self.jar.filter_cookies(URL(self.base + path))
+        return "; ".join(f"{key}={item.value}" for key, item in jar.items())
+
     async def request(self, path, body=None, plain=False):
         self.stage = path.split("?")[0]
-        headers = {"Origin": self.base[:-1], "Accept-Encoding": "gzip, deflate"}
+        headers = {
+            "Origin": self.base[:-1],
+            "Accept-Encoding": "identity",
+            "Accept": "text/html,application/xhtml+xml,*/*",
+            "Connection": "close",
+        }
         if path != "zlogin.html":
             ref = {"logon.cgi": "zlogin.html", "zindex.html": "logon.cgi"}
             headers["Referer"] = self.base + ref.get(path, "zindex.html")
-        if self.token:
-            headers["Cookie"] = "Cookies=" + self.token
+        cookies = self.cookie_header(path)
+        if cookies:
+            headers["Cookie"] = cookies
         if plain:
             headers["Content-Type"] = "text/plain"
         async with self.http.request("GET" if body is None else "POST",
                 self.base + path, data=body, headers=headers,
                 allow_redirects=False, ssl=self.context) as response:
             check(response.status in (200, 302), f"HTTP {response.status}")
-            for header in response.headers.getall("Set-Cookie", []):
-                match = re.match(r"\s*Cookies=([^;\r\n]+)", header)
-                if match:
-                    self.token = match[1].strip().strip('"')
-            if not self.token and "Cookies" in response.cookies:
-                self.token = response.cookies["Cookies"].value
+            self.status[self.stage] = response.status
+            self.jar.update_cookies(response.cookies, response_url=response.url)
+            for raw in response.headers.getall("Set-Cookie", []):
+                self.cookie_count += 1
+                # Some firmware emits a non-standard session token.
+                if re.match(r"\s*Cookies=", raw) and "Cookies" not in response.cookies:
+                    token = raw.split(";", 1)[0].split("=", 1)[1].strip().strip('"')
+                    if re.fullmatch(r"[!-~]+", token):
+                        self.jar.update_cookies({"Cookies": token}, response_url=response.url)
             return await response.text(errors="replace")
 
     @asynccontextmanager
     async def session(self):
-        self.token = ""
-        async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar(),
-                timeout=aiohttp.ClientTimeout(total=12)) as self.http:
+        self.jar = aiohttp.CookieJar(unsafe=True)
+        self.status = {}
+        self.cookie_count = 0
+        # Keep the login cookie, but never reuse the switch's TCP connection.
+        async with aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(force_close=True),
+            cookie_jar=aiohttp.DummyCookieJar(),
+            timeout=aiohttp.ClientTimeout(total=12),
+        ) as self.http:
             login = await self.request("zlogin.html")
             digest = hashlib.sha256(self.password.encode()).hexdigest()
+            interrupted = False
             try:
                 result = await self.request("logon.cgi", {"password": digest})
             except (aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError, ConnectionResetError):
                 # Some firmware closes the POST early. Verify once, never replay a login.
+                interrupted = True
                 result = ""
-            if re.search(r"""\ballow\s*=\s*['"]?0\b""", result):
-                pattern = r"""\berrType\s*=\s*['"]?(\d+)"""
-                code = re.search(pattern, result)
+            flag = re.search(r"""\ballow\s*=\s*['"]?([01])\b""", result)
+            allowed = flag[1] if flag else "unknown"
+            pattern = r"""\berrType\s*=\s*['"]?(\d+)"""
+            code = re.search(pattern, result)
+            if allowed == "0" or (allowed == "unknown" and code and code[1] in ("1", "2")):
                 if not code or code[1] == "0":
                     code = re.search(pattern, await self.request("zlogin.html"))
                 self.stage = "logon.cgi"
@@ -175,20 +200,35 @@ class Client:
                 if code and code[1] == "2":
                     raise Error("Another session is active. Log out or wait for expiry.")
                 raise Error("The switch denied login.")
+            confirmed = False
             try:
                 index = await self.request("zindex.html")
-                check(self.token, "No session cookie after login.")
-                check(not re.search(r"\ballow\s*=\s*0\b", index), "Session not accepted.")
-                check(re.search(r"\bGS1200-8\s*v3\b", index, re.I)
-                      or ("zPort.html" in index and re.search(r"\bGS1200-8\s*v3\b", login, re.I)),
-                      "Cannot confirm GS1200-8v3 model or authenticated index.")
+                has_cookie = bool(self.cookie_header("zindex.html"))
+                menu = "zPort.html" in index and "zVLAN_1Q_List.html" in index
+                summary = (f"POST={self.status.get('logon.cgi', 'no response')}, "
+                           f"interrupted={interrupted}, allow={allowed}, "
+                           f"Set-Cookie count={self.cookie_count}, cookie_available={has_cookie}, "
+                           f"index={self.status.get('zindex.html')}, menu={menu}")
+                if interrupted and not has_cookie:
+                    self.stage = "logon.cgi"
+                    raise Error("Connection interrupted during login. " + summary)
+                check(not re.search(r"""\ballow\s*=\s*['"]?0\b""", index),
+                      "Session rejected. " + summary)
+                check(has_cookie,
+                      "Session not confirmed. " + summary)
+                model = r"\bGS1200-8\s*v3\b"
+                check(re.search(model, index, re.I) or (menu and re.search(model, login, re.I)),
+                      "Cannot confirm GS1200-8v3 model or authenticated index. " + summary)
+                confirmed = True
                 self.identity = dict(re.findall(r'(\w+Str)\s*:\s*\[\s*"([^"]*)"', login))
                 yield self
             finally:
                 stage = self.stage
-                if self.token:
+                cookies = self.cookie_header("zlogout.cgi")
+                if confirmed or (allowed == "1" and cookies):
                     with suppress(Error, aiohttp.ClientError, TimeoutError, OSError):
-                        await self.request("zlogout.cgi", "Cookies=" + self.token + "\r\n", True)
+                        await self.request("zlogout.cgi", cookies + "\r\n", True)
+                self.jar.clear()
                 self.stage = stage
 
     async def network(self):

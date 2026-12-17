@@ -106,9 +106,11 @@ class Login(unittest.IsolatedAsyncioTestCase):
         from aiohttp.test_utils import TestServer
         self.answer = 'var allow = 1;'
         self.paths = []
+        self.transports = []
 
         async def handler(request):
             self.paths.append(request.path)
+            self.transports.append(request.transport)
             if request.path == "/logon.cgi":
                 self.assertTrue(request.headers["Referer"].endswith("/zlogin.html"))
                 return web.Response(text=self.answer, headers={"Set-Cookie":"Cookies=test=; Path=/"})
@@ -126,6 +128,15 @@ class Login(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(server.close)
         self.client = api.Client({"host":"example.invalid", "password":"test"}, api.tls(True))
         self.client.base = str(server.make_url("/"))
+
+    async def test_fresh_connections_preserve_session(self):
+        async with self.client.session():
+            await self.client.request("zPort.html")
+        self.assertEqual(self.paths, [
+            "/zlogin.html", "/logon.cgi", "/zindex.html", "/zPort.html", "/zlogout.cgi"
+        ])
+        self.assertEqual(len(set(self.transports)), len(self.paths))
+        self.assertFalse(self.client.cookie_header("zPort.html"))
 
     async def test_stage_after_logout(self):
         with self.assertRaisesRegex(api.Error, "Missing pvids"):

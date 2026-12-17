@@ -2,7 +2,7 @@
 
 Manage Ethernet ports and VLAN profiles on the eight-port, non-PoE Zyxel GS1200-8v3 over local HTTPS.
 
-**Experimental.** The offline tests use simulated switch responses. The integration has not yet been tested on physical hardware or inside Home Assistant. Back up your switch configuration and keep a separate management port available before enabling writes.
+**Experimental.** A standalone diagnostic verified login, port and VLAN reads, and logout on a GS1200-8v3 running V1.00(ACPT.2)C0. Version 0.1.2 opens a fresh HTTPS connection for every request while preserving session cookies. Home Assistant setup and writes still need hardware testing. Back up your switch configuration and keep a separate management port available before enabling writes.
 
 ## Install with HACS
 

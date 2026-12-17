@@ -1,4 +1,5 @@
 """Coordinator contract tests with local stand-ins for Home Assistant."""
+import asyncio
 import importlib.util
 import json
 from pathlib import Path
@@ -12,6 +13,9 @@ class StubCoordinator:
     def __init__(self, *args, **kwargs):
         self.update_interval = kwargs["update_interval"]
         self.data = None
+
+    def async_update_listeners(self):
+        pass
 
     def async_set_updated_data(self, data):
         self.data = data
@@ -90,6 +94,7 @@ class Policy(unittest.IsolatedAsyncioTestCase):
         c.client.change.side_effect = TimeoutError()
         with self.assertRaises(RuntimeError):
             await c.write("enabled", 1, 3)
+        self.assertFalse(c.operations)
         self.store.async_remove.assert_awaited_once()
         self.assertEqual(c.data, {"identity": {}})
         c.client.session.assert_called_once()
@@ -110,3 +115,32 @@ class Policy(unittest.IsolatedAsyncioTestCase):
             await c._async_update_data()
             c.client.read.assert_awaited_once()
             self.store.async_load.assert_not_called()
+
+    async def test_queue_and_cancellation(self):
+        c = self.coordinator()
+        events = []
+        c.async_update_listeners = lambda: events.append(
+            (c.progress("profile", 3), c.progress("enabled", 2)))
+        async with c.operation("profile", 3, (20, {30})):
+            queued = asyncio.create_task(c.write("enabled", 1, 2))
+            await asyncio.sleep(0)
+            self.assertEqual(events[-1], ("running", "queued"))
+            queued.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await queued
+            self.assertEqual(events[-1], ("running", None))
+        self.assertEqual(events[-1], (None, None))
+        c.client.session.assert_not_called()
+
+    async def test_write_and_refresh_indication(self):
+        c = self.coordinator()
+        c.data = {"identity": {}, "enabled": {3: 1}}
+        events = []
+        c.async_update_listeners = lambda: events.append(
+            (c.progress("enabled", 3), c.progress("refresh", None), c.data["enabled"][3]))
+        c.client.change.return_value = {"enabled": {3: 0}}
+        await c.write("enabled", 0, 3)
+        await c._async_update_data()
+        self.assertEqual(events, [("running", None, 1), (None, None, 0),
+                                  (None, "running", 0), (None, None, 0)])
+        self.assertEqual(c.client.session.call_count, 2)

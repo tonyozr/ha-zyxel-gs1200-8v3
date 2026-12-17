@@ -1,6 +1,7 @@
 """Home Assistant integration for Zyxel GS1200-8v3."""
 from homeassistant.config_entries import ConfigEntryState
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from homeassistant.helpers.storage import Store
 
@@ -46,8 +47,28 @@ class Coordinator(DataUpdateCoordinator):
         self.cfg = {**entry.data, **entry.options}
         self.client = Client(self.cfg, context)
         self.lock = asyncio.Lock()
+        self.operations = {}
         self.native = int(self.cfg.get("native", 1))
         self.tags = {int(i) for i in self.cfg.get("tags", "").split(",") if i.strip()}
+
+    @asynccontextmanager
+    async def operation(self, key, port=None, value=None):
+        """Notify listeners without initiating a refresh or changing availability."""
+        ticket = object()
+        self.operations[ticket] = (key, port, value)
+        try:
+            self.async_update_listeners()
+            async with self.lock:
+                yield
+        finally:
+            del self.operations[ticket]
+            self.async_update_listeners()
+
+    def progress(self, key, port):
+        for index, (field, target, _) in enumerate(self.operations.values()):
+            if (key, port) == (field, target):
+                return "queued" if index else "running"
+        return None
 
     def mark_observed(self, fields):
         self.observed_at = datetime.now(timezone.utc).isoformat()
@@ -67,7 +88,7 @@ class Coordinator(DataUpdateCoordinator):
 
     async def _async_update_data(self):
         try:
-            async with self.lock:
+            async with self.operation("refresh"):
                 async with self.client.session():
                     data = await self.client.read()
                 self.mark_observed(data)
@@ -88,7 +109,7 @@ class Coordinator(DataUpdateCoordinator):
             raise UpdateFailed(detail) from exc
 
     async def write(self, key, value, port=None):
-        async with self.lock:
+        async with self.operation(key, port, value):
             try:
                 async with self.client.session():
                     current = await self.client.read(key)

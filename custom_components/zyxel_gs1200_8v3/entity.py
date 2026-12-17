@@ -20,6 +20,15 @@ class Base(CoordinatorEntity):
         }
 
     @property
+    def icon(self):
+        progress = self.coordinator.progress(self.key, self.port)
+        if progress == "running":
+            return "mdi:timer-sand"
+        if progress == "queued":
+            return "mdi:clock-outline"
+        return super().icon
+
+    @property
     def value(self):
         v = self.coordinator.data.get(self.key)
         return v.get(self.port) if self.port and v is not None else v
@@ -29,6 +38,8 @@ class Base(CoordinatorEntity):
         d = self.coordinator.data
         field = "pvid" if self.key == "profile" else self.key
         attrs = {"last_observed": self.coordinator.observations.get(field)}
+        if progress := self.coordinator.progress(self.key, self.port):
+            attrs["operation_status"] = progress
         if self.key in ("pvid", "profile") and "pvid" in d:
             return {**attrs, "tagged": members(d, self.port, 2), "untagged": members(d, self.port, 3),
                     "pvid": d["pvid"][self.port], "admin_enabled": d.get("enabled", {}).get(self.port) == 1 if "enabled" in d else None}

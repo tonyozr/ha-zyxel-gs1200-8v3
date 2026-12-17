@@ -27,6 +27,12 @@ Requests taking at least three seconds produce a warning with the endpoint and d
 
 Readings can become stale between updates. Check the `last_observed` attribute for the snapshot time. If the initial read fails with polling off, the integration can restore previously saved readings. A failed write clears the snapshot because the switch may have applied part of the change.
 
+## Operation indicators
+
+The device's **Current operation** sensor shows the active task, for example **Port 3 · Applying VLAN 20 profile**, or **Idle** when the queue is empty. Its attributes include `busy`, the number of waiting jobs (`queued`), and the active operation's port and target where applicable. Idle means the operation ended, including after an error.
+
+Where the dashboard displays entity icons, the active control shows an hourglass and waiting controls show a clock. The control keeps its confirmed state until verification. While a change is pending, the control exposes `operation_status` as `running` or `queued`. Progress notifications are local and do not request additional switch data.
+
 ## Enable port controls
 
 Port and global writes are disabled until you grant permission. Open **Configure** and select only the client ports you want to manage. Exclude the uplink, the Home Assistant port and any port used to reach the switch. Global controls affect the entire switch, including protected ports.

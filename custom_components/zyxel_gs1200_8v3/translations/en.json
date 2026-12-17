@@ -1,0 +1,39 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Zyxel GS1200-8v3",
+        "description": "Log out of the web UI. Enter host without https://. Initially read-only.",
+        "data": {
+          "host": "Host / IP",
+          "password": "Password",
+          "verify": "Verify HTTPS certificate"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Check TLS, password, model and other web sessions.",
+      "invalid_host": "Host / IP"
+    },
+    "abort": {
+      "already_configured": "Already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "VLAN",
+        "description": "Exclude uplink and HA paths. For Device selects VLAN, enter a native VLAN and comma-separated tagged VLANs. A fixed VLAN removes all other memberships and briefly disables the port.",
+        "data": {
+          "ports": "Writable ports",
+          "native": "Native VLAN",
+          "tags": "Allowed tagged VLANs",
+          "system": "Allow global controls and VLAN deletion"
+        }
+      }
+    },
+    "error": {
+      "invalid_tags": "Use VLANs 1–4094 excluding the native VLAN."
+    }
+  }
+}

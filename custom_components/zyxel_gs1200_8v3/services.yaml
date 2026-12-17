@@ -1,0 +1,98 @@
+{
+  "create_vlan": {
+    "name": "Create VLAN with a tagged member",
+    "fields": {
+      "entry_id": {
+        "required": true,
+        "selector": {
+          "config_entry": {
+            "integration": "zyxel_gs1200_8v3"
+          }
+        }
+      },
+      "vlan": {
+        "name": "VLAN ID (native for profiles)",
+        "required": true,
+        "selector": {
+          "number": {
+            "min": 1,
+            "max": 4094,
+            "mode": "box"
+          }
+        }
+      },
+      "port": {
+        "required": true,
+        "selector": {
+          "number": {
+            "min": 1,
+            "max": 8
+          }
+        }
+      }
+    }
+  },
+  "delete_vlan": {
+    "name": "Delete VLAN",
+    "fields": {
+      "entry_id": {
+        "required": true,
+        "selector": {
+          "config_entry": {
+            "integration": "zyxel_gs1200_8v3"
+          }
+        }
+      },
+      "vlan": {
+        "name": "VLAN ID (native for profiles)",
+        "required": true,
+        "selector": {
+          "number": {
+            "min": 1,
+            "max": 4094,
+            "mode": "box"
+          }
+        }
+      }
+    }
+  },
+  "set_profile": {
+    "name": "Replace all port memberships and PVID",
+    "fields": {
+      "entry_id": {
+        "required": true,
+        "selector": {
+          "config_entry": {
+            "integration": "zyxel_gs1200_8v3"
+          }
+        }
+      },
+      "vlan": {
+        "name": "VLAN ID (native for profiles)",
+        "required": true,
+        "selector": {
+          "number": {
+            "min": 1,
+            "max": 4094,
+            "mode": "box"
+          }
+        }
+      },
+      "port": {
+        "required": true,
+        "selector": {
+          "number": {
+            "min": 1,
+            "max": 8
+          }
+        }
+      },
+      "tagged": {
+        "name": "Tagged VLAN IDs, e.g. [20, 30]. Omit for fixed mode",
+        "selector": {
+          "object": {}
+        }
+      }
+    }
+  }
+}

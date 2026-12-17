@@ -1,0 +1,299 @@
+"""Local GS1200-8v3 web protocol. Serialize whole transactions in HA."""
+import hashlib
+import re
+import ssl
+from contextlib import asynccontextmanager, suppress
+from urllib.parse import urlencode
+
+import aiohttp
+
+PORTS = range(1, 9)
+SPEED = ["Auto", "1000 Full", "100 Auto", "100 Full", "10 Auto", "10 Full"]
+
+
+class Error(Exception):
+    """Invalid or unconfirmed operation."""
+
+
+def check(ok, msg="Unsupported firmware response"):
+    if not ok:
+        raise Error(msg)
+
+
+def tls(verify):
+    ctx = ssl.create_default_context()
+    ctx.set_ciphers("DEFAULT:AES128-GCM-SHA256")
+    if not verify:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def array(page, key):
+    match = re.search(r"\b" + key + r"""\s*[:=]\s*\[([\d,'"\s]*)\]""", page)
+    check(match, "Missing " + key)
+    values = [int(x.strip(" '\"\n")) for x in match[1].split(",") if x.strip()]
+    check(len(values) >= 8, "Short array " + key)
+    return dict(zip(PORTS, values))
+
+
+def table(payload):
+    vlans = {}
+    indices = set()
+    for row in payload.strip().strip(";").split(";"):
+        f = [x.strip() for x in row.split(",")]
+        check(len(f) >= 6, "Unexpected VLAN record")
+        idx, vid, tag, untag = map(int, (f[0], f[1], f[4], f[5]))
+        check(1 <= vid <= 4094 and vid not in vlans and idx not in indices)
+        check((tag | untag) & ~510 == 0, "Unknown VLAN port mask")
+        indices.add(idx)
+        vlans[vid] = (idx, f[2], tag, untag & ~tag)
+    check(1 in vlans, "Missing default VLAN")
+    return vlans
+
+
+def members(data, port, field):
+    return sorted(v for v, row in data["vlans"].items() if row[field] & (1 << port))
+
+
+def vlan_request(data, vid, port, mode):
+    vlans = data["vlans"]
+    old = vlans.get(vid)
+    if old:
+        idx, name, t, u = old
+    else:
+        check(mode in ("tagged", "untagged"), "Unknown VLAN")
+        used = {row[0] for row in vlans.values()}
+        idx = next(i for i in range(1, 4096) if i not in used)
+        name, t, u = str(vid), 0, 0
+    before = t | u
+    action = "mod" if old else "add"
+    if mode == "delete":
+        check(vid != 1 and vid != data["management"] and vid not in data["pvid"].values(),
+              "Default, management or active PVID cannot be deleted")
+        action = "del"
+    else:
+        bit = 1 << port
+        t = (t & ~bit) | (bit if mode == "tagged" else 0)
+        u = (u & ~bit) | (bit if mode == "untagged" else 0)
+        if old and old[2:] == (t, u):
+            return None, vlans
+        check(re.fullmatch(r"[\w.-]{0,32}", name, re.ASCII), "Unsupported VLAN name")
+    params = dict(action=action, vid=vid, vidx=idx)
+    if not old:
+        params["fid"] = 0
+    params.update(untagMbrs=u, tagMbrs=t)
+    if action == "mod":
+        after = t | u
+        params.update(addPbmp=after & ~before, delPbmp=before & ~after,
+                      changePcnt=(before ^ after).bit_count())
+    expected = vlans.copy()
+    if action == "del":
+        del expected[vid]
+    else:
+        params["name"] = name
+        expected[vid] = (idx, name, t, u)
+    params["trunkBitMap"] = data["trunk"]
+    return params, expected
+
+
+class Client:
+    def __init__(self, cfg, context):
+        self.base = "https://" + cfg["host"] + "/"
+        self.context = context
+        self.password = cfg["password"]
+        self.allowed = set(map(int, cfg.get("ports", [])))
+        self.system = cfg.get("system", False)
+
+    async def request(self, path, body=None, plain=False):
+        headers = {"Origin": self.base[:-1], "Referer": self.base + "zindex.html"}
+        if self.token:
+            headers["Cookie"] = "Cookies=" + self.token
+        if plain:
+            headers["Content-Type"] = "text/plain"
+        async with self.http.request("GET" if body is None else "POST",
+                self.base + path, data=body, headers=headers,
+                allow_redirects=False, ssl=self.context) as response:
+            check(response.status in (200, 302), f"HTTP {response.status}")
+            if "Cookies" in response.cookies:
+                self.token = response.cookies["Cookies"].value
+            return await response.text(errors="replace")
+
+    @asynccontextmanager
+    async def session(self):
+        self.token = ""
+        async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar(),
+                timeout=aiohttp.ClientTimeout(total=12)) as self.http:
+            login = await self.request("zlogin.html")
+            digest = hashlib.sha256(self.password.encode()).hexdigest()
+            result = await self.request("logon.cgi", {"password": digest})
+            check(not re.search(r"\ballow\s*=\s*0", result) and self.token,
+                  "Login failed. Close other web sessions and check password.")
+            try:
+                index = await self.request("zindex.html")
+                check("GS1200-8v3" in index, "Expected GS1200-8v3. Check login/session.")
+                self.identity = dict(re.findall(r'(\w+Str)\s*:\s*\[\s*"([^"]*)"', login))
+                yield self
+            finally:
+                with suppress(Error, aiohttp.ClientError, TimeoutError):
+                    await self.request("zlogout.cgi", "Cookies=" + self.token + "\r\n", True)
+
+    async def network(self):
+        page = await self.request("zVLAN_1Q_List.html")
+        pvid = array(page, "pvids")
+        trunk = array(page, "_trunk_info") if "_trunk_info" in page else None
+        mgmt = re.search(r"""mgmt_vlan\s*:\s*\[\s*['"]?(\d+)""", page)
+        return dict(vlans=table(await self.request("vlanEntry.xml")), pvid=pvid,
+                    management=int(mgmt[1]) if mgmt else None,
+                    trunk=sum(1 << (p-1) for p in PORTS if trunk[p]) if trunk else None,
+                    vlan_enabled=not bool(re.search(r"\bvlanState\s*=\s*0\b", page)))
+
+    async def read(self):
+        d = await self.network()
+        page = await self.request("zPort.html")
+        check(re.search(r"\bmax_port_num\s*=\s*8\b", page))
+        d.update(enabled=array(page, "state"), flow=array(page, "fc_cfg"),
+                 speed=array(page, "spd_cfg"), identity=self.identity)
+        check(all(d["enabled"][p] in (0, 1) and d["flow"][p] in (0, 1)
+                  and d["speed"][p] in range(6) for p in PORTS))
+        for key, pattern in [("loop", r"lpEn\s*=\s*\[\s*(\d+)"),
+                             ("storm", r"sc_en\s*=\s*(\d+)"), ("pps", r"pps\s*=\s*(\d+)")]:
+            if m := re.search(pattern, page):
+                d[key] = int(m[1])
+        for path in ["portStatus.xml", "zadvenced_set_modify.html",
+                     "zManagement.html", "zIGMP_Snooping.html"]:
+            with suppress(Error, ValueError, aiohttp.ClientError, TimeoutError):
+                page = await self.request(path)
+                if path == "portStatus.xml":
+                    m = re.search(r'portStatus\s*=\s*"([^"]+)"', page)
+                    if m:
+                        link, rate = [array("a=["+x+"]", "a") for x in m[1].split("&")[:2]]
+                        d["link"] = {p: {1: 10, 2: 100, 3: 1000}.get(rate[p])
+                                     if link[p] else 0 for p in PORTS}
+                elif path.startswith("zadv"):
+                    for k in ("ingress", "egress"):
+                        d[k] = {p: v*32 for p, v in array(page, k).items()}
+                elif path.startswith("zMan"):
+                    for k, pat in [("led", r"led_eco\s*=\s*(\d+)"),
+                                   ("eee", r"eeeinfo_ds\s*=\s*\{[^}]*enable_bit\s*:\s*(0x[\da-fA-F]+|\d+)"),
+                                   ("snmp", r"snmpv2\s*:\s*(\d+)")]:
+                        if m := re.search(pat, page):
+                            d[k] = int(bool(int(m[1], 0)))
+                else:
+                    for k, field in [("igmp", "state"), ("drop", "umcdropState"), ("router", "rstic")]:
+                        if m := re.search(r"igmp_ds\s*=\s*\{[^}]*\b"+field+r"\s*:\s*(\d+)", page):
+                            d[k] = int(m[1])
+        return d
+
+    async def ethernet(self, d, p, k, v):
+        values = {key: d[key].copy() for key in ("enabled", "flow", "speed")}
+        values[k][p] = v
+        def mask(key):
+            return sum(values[key][i] << (i-1) for i in PORTS)
+        body = {f"g_port_speed{i-1}": str(values["speed"][i]) for i in PORTS}
+        body.update(g_port_map=str(1 << (p-1)), g_port_state=str(mask("enabled")),
+                    g_port_flwcl=str(mask("flow")), g_port_map_poe="-1", g_port_poe="-1")
+        await self.request("zport_setting.cgi", body)
+        page = await self.request("zPort.html")
+        for key, field in zip(values, ("state", "fc_cfg", "spd_cfg")):
+            check(array(page, field) == values[key], "Port settings did not match readback")
+        d.update(values)
+
+    async def vlan(self, d, vid, p, mode):
+        params, expected = vlan_request(d, vid, p, mode)
+        if not params:
+            return
+        if d["management"] == vid:
+            check(expected[vid][2] | expected[vid][3], "Last management port")
+        await self.request("zqvlanSet.cgi?" + urlencode(params))
+        actual = table(await self.request("vlanEntry.xml"))
+        check(actual == expected, "VLAN table mismatch. Inspect switch before retrying")
+        d["vlans"] = actual
+
+    async def profile(self, d, p, native, tagged):
+        check(p in self.allowed and d["vlan_enabled"], "Port protected or VLAN disabled")
+        check(d["trunk"] is not None and not d["trunk"] & (1 << (p-1)),
+              "LAG or unknown trunk map")
+        check(d["management"] in d["vlans"], "Unknown management VLAN")
+        check(native not in tagged and {native, *tagged} <= d["vlans"].keys(),
+              "Create VLANs first. Native VLAN cannot also be tagged")
+        mg = d["management"]
+        if mg not in {native, *tagged}:
+            check((d["vlans"][mg][2] | d["vlans"][mg][3]) & ~(1 << p),
+                  "Last management port")
+        if matches(d, p, native, tagged):
+            return
+        restore = d["enabled"][p]
+        if restore:
+            await self.ethernet(d, p, "enabled", 0)
+        # Leave disabled on any mismatch. Never bring up a partial profile.
+        await self.vlan(d, native, p, "untagged")
+        if d["pvid"][p] != native:
+            new = {**d["pvid"], p: native}
+            params = {f"vid{i-1}": new[i] for i in PORTS}
+            params.update(changePbmp=1 << p, changePcnt=1, trunkBitMap=d["trunk"])
+            await self.request("zqvlanPvidSet.cgi?" + urlencode(params))
+            d.update(await self.network())
+            check(new == d["pvid"], "PVID readback mismatch")
+        for vid in sorted(tagged):
+            await self.vlan(d, vid, p, "tagged")
+        for vid in sorted(set(members(d, p, 2) + members(d, p, 3)) - {native, *tagged}):
+            await self.vlan(d, vid, p, "remove")
+        d.update(await self.network())
+        check(matches(d, p, native, tagged), "Profile mismatch. Port left disabled")
+        if restore:
+            await self.ethernet(d, p, "enabled", 1)
+
+    async def change(self, d, key, value, p=None):
+        if p is not None:
+            check(p in self.allowed, "Protected port")
+        else:
+            check(self.system, "System writes disabled")
+        if key == "profile":
+            await self.profile(d, p, *value)
+        elif key in ("create", "delete"):
+            check(d["trunk"] == 0 and d["management"] in d["vlans"] and d["vlan_enabled"],
+                  "Check VLAN and LAG configuration")
+            if key == "create":
+                check(value not in d["vlans"], "VLAN already exists")
+                await self.vlan(d, value, p, "tagged")
+            else:
+                check(value in d["vlans"] and not any(value in d["vlans"] and
+                      (d["vlans"][value][2] | d["vlans"][value][3]) & (1 << i)
+                      for i in set(PORTS)-self.allowed), "Unknown VLAN or protected members")
+                await self.vlan(d, value, None, "delete")
+        elif key in ("flow", "enabled", "speed"):
+            await self.ethernet(d, p, key, value)
+        elif key in ("ingress", "egress"):
+            check(value % 32 == 0 and 0 <= value <= 1000000, "Invalid rate")
+            form = {"g_selMask": str(1 << (p-1))}
+            for k in ("ingress", "egress"):
+                rates = d[k].copy()
+                if k == key:
+                    rates[p] = value
+                form[f"g_{k}Speed"] = "".join(f"{rates[i]//32}_" for i in PORTS)
+            await self.request("zrate_limit_set.cgi", form)
+        elif key in ("storm", "loop", "pps"):
+            settings = {**d, key: value}
+            await self.request("zloop_prevention_set.cgi", {
+                field: str(settings[k]) for k, field in
+                [("loop", "lpEn"), ("storm", "storm_ctrl_en"), ("pps", "storm_ctrl_pps")]})
+        elif key == "led":
+            await self.request("led_cfg.cgi", {"led_state_f": str(value)})
+        elif key == "eee":
+            await self.request(f"zeeeSet.cgi?state={value}&portBit=4294967295")
+        elif key in ("igmp", "drop", "router"):
+            check(d["trunk"] == 0, "Unsupported trunk")
+            param = {"igmp": "igmp_mode", "drop": "MCstate", "router": "mrouter"}[key]
+            await self.request(f"zigmpSnooping.cgi?{param}={value}&trunkBitMap=0")
+        else:
+            raise Error("Unsupported setting")
+        after = await self.read()
+        if key not in ("profile", "create", "delete"):
+            check((after[key][p] if p else after[key]) == value, "Write not confirmed")
+        return after
+
+
+def matches(d, p, native, tagged):
+    return (d["pvid"][p] == native and members(d, p, 3) == [native]
+            and members(d, p, 2) == sorted(tagged))

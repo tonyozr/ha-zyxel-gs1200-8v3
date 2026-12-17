@@ -14,7 +14,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 class Reading(Base, SensorEntity):
     @property
     def native_value(self):
-        return len(self.value) if self.key == "vlans" else self.value
+        return len(self.value) if self.key == "vlans" and self.value is not None else self.value
 
     @property
     def native_unit_of_measurement(self):
@@ -22,6 +22,6 @@ class Reading(Base, SensorEntity):
 
     @property
     def extra_state_attributes(self):
-        if self.key == "vlans":
-            return {"ids": sorted(self.value), "enabled": self.coordinator.data["vlan_enabled"]}
+        if self.key == "vlans" and self.value is not None:
+            return {**(super().extra_state_attributes or {}), "ids": sorted(self.value), "enabled": self.coordinator.data["vlan_enabled"]}
         return super().extra_state_attributes

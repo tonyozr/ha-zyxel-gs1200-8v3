@@ -11,7 +11,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     c = entry.runtime_data
     items = [Choice(entry, k, label, p) for p in sorted(c.client.allowed)
              for k, label in [("profile", "VLAN"), ("speed", "Speed")]]
-    if c.client.system and "router" in c.data:
+    if c.client.system and (c.write_only or "router" in c.data):
         items.append(Choice(entry, "router", "IGMP router port"))
     async_add_entities(items)
 
@@ -24,8 +24,9 @@ class Choice(Base, SelectEntity):
         if self.key == "router":
             return ["Auto"] + list(map(str, range(1, 9)))
         c = self.coordinator
-        opts = [f"VLAN {v}" for v in sorted(c.data["vlans"])]
-        if c.tags and {c.native, *c.tags} <= c.data["vlans"].keys():
+        ids = set(c.data.get("vlans", {1, c.native, *c.tags}))
+        opts = [f"VLAN {v}" for v in sorted(ids)]
+        if c.tags and {c.native, *c.tags} <= ids:
             opts.insert(0, DEVICE)
         if self.current_option == CUSTOM:
             opts.append(CUSTOM)
@@ -34,10 +35,12 @@ class Choice(Base, SelectEntity):
     @property
     def current_option(self):
         if self.key == "speed":
-            return SPEED[self.value]
+            return SPEED[self.value] if self.value is not None else None
         if self.key == "router":
             return {0: "Auto", **{1 << i: str(i+1) for i in range(8)}}.get(self.value)
         c = self.coordinator
+        if "pvid" not in c.data:
+            return None
         native = c.data["pvid"][self.port]
         if matches(c.data, self.port, native, set()):
             return f"VLAN {native}"

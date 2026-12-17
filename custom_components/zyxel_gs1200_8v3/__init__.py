@@ -1,7 +1,8 @@
 """Home Assistant integration for Zyxel GS1200-8v3."""
 from homeassistant.config_entries import ConfigEntryState
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from homeassistant.helpers.storage import Store
 
 from aiohttp import ClientError
 import voluptuous as vol
@@ -19,20 +20,60 @@ VID = vol.All(vol.Coerce(int), vol.Range(min=1, max=4094))
 PORT = vol.All(vol.Coerce(int), vol.Range(min=1, max=8))
 
 
+def snapshot_store(hass, entry):
+    return Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
+
+
+def restore(snapshot):
+    """JSON keys are strings. Restore port and VLAN numbers for the API."""
+    if not snapshot:
+        return {"identity": {}}
+    data = snapshot["data"]
+    for key in ("vlans", "pvid", "link", "enabled", "flow", "speed", "ingress", "egress"):
+        if key in data:
+            data[key] = {int(i): v for i, v in data[key].items()}
+    return data
+
+
 class Coordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry, context):
+        self.write_only = entry.options.get("write_only", True)
+        self.store = snapshot_store(hass, entry)
+        self.observed_at = None
         super().__init__(hass, logging.getLogger(__name__), name=DOMAIN,
-                         config_entry=entry, update_interval=timedelta(seconds=90))
+                         config_entry=entry, update_interval=None if self.write_only else timedelta(seconds=90))
         self.cfg = {**entry.data, **entry.options}
         self.client = Client(self.cfg, context)
         self.lock = asyncio.Lock()
         self.native = int(self.cfg.get("native", 1))
         self.tags = {int(i) for i in self.cfg.get("tags", "").split(",") if i.strip()}
 
-    async def _async_update_data(self):
+    async def remember(self, data):
+        self.observed_at = datetime.now(timezone.utc).isoformat()
+        # Persist only parsed readings. Never store client credentials or cookies.
         try:
-            async with self.lock, self.client.session():
-                return await self.client.read()
+            saved = {
+                k: {str(i): v for i, v in value.items()} if isinstance(value, dict) else value
+                for k, value in data.items() if k != "identity"
+            }
+            saved["identity"] = {"firmwareStr": data.get("identity", {}).get("firmwareStr")}
+            await self.store.async_save({"data": saved, "time": self.observed_at})
+        except Exception:
+            logging.getLogger(__name__).exception("Could not save local state")
+
+    async def _async_update_data(self):
+        if self.write_only:
+            if self.data is not None:
+                return self.data
+            snapshot = await self.store.async_load()
+            self.observed_at = snapshot.get("time") if snapshot else None
+            return restore(snapshot)
+        try:
+            async with self.lock:
+                async with self.client.session():
+                    data = await self.client.read()
+                await self.remember(data)
+                return data
         except ERRORS as exc:
             raise UpdateFailed(explain(exc, self.client.stage)) from exc
 
@@ -42,10 +83,17 @@ class Coordinator(DataUpdateCoordinator):
                 async with self.client.session():
                     current = await self.client.read()
                     data = await self.client.change(current, key, value, port)
+                await self.remember(data)
                 self.async_set_updated_data(data)
             except ERRORS as exc:
                 detail = explain(exc, self.client.stage)
-                self.async_set_update_error(UpdateFailed(detail))
+                if self.write_only:
+                    # A failed write can be partial. Keep controls usable for recovery.
+                    self.observed_at = None
+                    self.async_set_updated_data(restore(None))
+                    await self.store.async_remove()
+                else:
+                    self.async_set_update_error(UpdateFailed(detail))
                 raise HomeAssistantError(f"{detail}. Verify port and VLAN state before retrying.") from exc
 
 
@@ -86,3 +134,7 @@ async def reload_entry(hass, entry):
 
 async def async_unload_entry(hass, entry):
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass, entry):
+    await snapshot_store(hass, entry).async_remove()

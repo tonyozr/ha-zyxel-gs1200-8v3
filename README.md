@@ -15,9 +15,17 @@ Manage Ethernet ports and VLAN profiles on the eight-port, non-PoE Zyxel GS1200-
 
 HTTPS certificate verification is enabled by default. For a self-signed certificate, use a trusted CA where possible. Disabling verification exposes the connection to impersonation, even on a local network.
 
+## Connection policy
+
+**Connect only when making changes** defaults to on for new and existing entries in 0.1.4. Setup, startup, reloading and entity refreshes use local data only. Credentials are checked on the first write. The integration reads live settings before changing them, verifies the result and attempts to log out. It never uses cached values to construct a write.
+
+Until a successful operation supplies data, readings show Unknown. The initial VLAN choices come from VLAN 1 and your configured native and tagged IDs. Once available, the latest readings are stored locally across restarts. Check the `last_observed` attribute for the time of the snapshot. External changes and link status can remain stale. After a failed write the integration clears the snapshot because the switch may have applied part of the change.
+
+To restore live polling, open **Configure** and clear **Connect only when making changes**. This reads the switch immediately and every 90 seconds. Enabling the option again stops polling and retains the last snapshot.
+
 ## Enable port controls
 
-The integration starts in read-only mode. Compare each port's PVID and its `tagged` and `untagged` attributes with the switch VLAN table. Open **Configure** and select only the client ports you want to manage. Exclude the uplink, the Home Assistant port and any port used to reach the switch. Global controls affect the entire switch, including protected ports.
+Port and global writes are disabled until you grant permission. Open **Configure** and select only the client ports you want to manage. Exclude the uplink, the Home Assistant port and any port used to reach the switch. Global controls affect the entire switch, including protected ports.
 
 ## Choose a VLAN profile
 
@@ -56,7 +64,7 @@ All three actions require administrator privileges.
 
 ## Other controls and limitations
 
-The integration polls every 90 seconds. It reports PVIDs, VLAN membership and link speed. Writable ports support Ethernet enablement, speed and duplex settings, and flow control.
+It reports PVIDs, VLAN membership and link speed. Writable ports support Ethernet enablement, speed and duplex settings, and flow control.
 
 Depending on the firmware response, additional controls include ingress and egress limits (32 kbit/s steps, 0 for unlimited), IGMP snooping, multicast filtering, the IGMP router port, panel LEDs, Energy Efficient Ethernet, loop prevention and broadcast storm control.
 

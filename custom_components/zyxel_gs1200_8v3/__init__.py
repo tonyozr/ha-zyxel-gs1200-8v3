@@ -14,7 +14,7 @@ import logging
 from .api import Client, Error, explain, tls
 
 DOMAIN = "zyxel_gs1200_8v3"
-PLATFORMS = ["sensor", "switch", "select", "number"]
+PLATFORMS = ["sensor", "switch", "select", "number", "button"]
 ERRORS = (Error, ClientError, TimeoutError, ValueError, KeyError, OSError)
 VID = vol.All(vol.Coerce(int), vol.Range(min=1, max=4094))
 PORT = vol.All(vol.Coerce(int), vol.Range(min=1, max=8))

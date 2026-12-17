@@ -19,7 +19,7 @@ HTTPS certificate verification is enabled by default. For a self-signed certific
 
 **Update periodically (every 90 seconds)** is off by default, including after an upgrade. Enable it under **Configure** to poll the switch. This replaces the previous connection setting.
 
-The integration reads the switch once during setup, startup or reload. With periodic updates off, no recurring timer is scheduled. To request a fresh reading, run `homeassistant.update_entity` on a switch sensor. Changes always use live settings and include verification and logout.
+The integration reads the switch once during setup, startup or reload. With periodic updates off, no recurring timer is scheduled. For a one-time update, open the device page and press **Refresh now**. This works even when no ports are writable. It reads all ports in one session and leaves the polling setting unchanged. Changes always use live settings and include verification and logout.
 
 Readings can become stale between updates. Check the `last_observed` attribute for the snapshot time. If the initial read fails with polling off, the integration can restore previously saved readings. A failed write clears the snapshot because the switch may have applied part of the change.
 
@@ -42,6 +42,16 @@ A fixed profile does not rewrite arbitrary incoming VLAN tags. Test how your fir
 **Changing a profile interrupts connectivity.** The integration disables an active port during the change and verifies membership and PVID before bringing it back up. A port that was already disabled stays disabled. A failed operation can leave partial changes and a disabled port. There is no automatic rollback. Check the switch through your backup management connection before retrying. Clients may need to renew their DHCP lease.
 
 ## Automations
+
+To refresh on demand, use **Button: Press** and select the switch’s **Refresh now** entity. The following example uses a placeholder entity ID. Replace it with the one from your device page.
+
+```yaml
+action: button.press
+target:
+  entity_id: button.my_switch_refresh_now
+```
+
+The button stays available if a read fails. Check the sensor’s `last_observed` attribute when periodic updates are off. The button timestamp only records a press.
 
 Use `select.select_option` with the exact option shown in Home Assistant. For a custom profile, open **Developer tools → Actions** and select the integration entry. This example replaces all memberships on port 4.
 

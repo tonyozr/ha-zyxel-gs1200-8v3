@@ -11,7 +11,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     c = entry.runtime_data
     items = [Choice(entry, k, label, p) for p in sorted(c.client.allowed)
              for k, label in [("profile", "VLAN"), ("speed", "Speed")]]
-    if c.client.system and (c.write_only or "router" in c.data):
+    if c.client.system and ("router" in c.data):
         items.append(Choice(entry, "router", "IGMP router port"))
     async_add_entities(items)
 

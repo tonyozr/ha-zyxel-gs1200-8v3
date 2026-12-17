@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Zyxel GS1200-8v3",
-        "description": "Enter the host without https://. Credentials are checked on the first change. Use Configure to enable writable ports or polling.",
+        "description": "Enter the host without https://. The switch is read once during setup. Use Configure to enable writable ports or polling.",
         "data": {
           "host": "Host / IP",
           "password": "Password",
@@ -22,9 +22,9 @@
     "step": {
       "init": {
         "title": "Switch settings",
-        "description": "When enabled, readings show the last saved state or Unknown. Turn off to poll every 90 seconds. Exclude uplink and HA paths. For Device selects VLAN, enter a native VLAN and comma-separated tagged VLANs. A fixed VLAN removes all other memberships and briefly disables the port.",
+        "description": "The switch is read once on setup or reload. Periodic updates are off by default. Exclude uplink and HA paths. For Device selects VLAN, enter a native VLAN and comma-separated tagged VLANs. A fixed VLAN removes all other memberships and briefly disables the port.",
         "data": {
-          "write_only": "Connect only when making changes (no background polling)",
+          "update_periodically": "Update periodically (every 90 seconds)",
           "ports": "Writable ports",
           "native": "Native VLAN",
           "tags": "Allowed tagged VLANs",

@@ -27,7 +27,7 @@ class Base(CoordinatorEntity):
     @property
     def extra_state_attributes(self):
         d = self.coordinator.data
-        attrs = {"last_observed": self.coordinator.observed_at} if self.coordinator.write_only else {}
+        attrs = {"last_observed": self.coordinator.observed_at} if not self.coordinator.periodic else {}
         if self.key in ("pvid", "profile") and "pvid" in d:
             return {**attrs, "tagged": members(d, self.port, 2), "untagged": members(d, self.port, 3),
                     "pvid": d["pvid"][self.port], "admin_enabled": bool(d["enabled"][self.port])}

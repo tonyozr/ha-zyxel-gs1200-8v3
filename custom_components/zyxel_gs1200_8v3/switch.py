@@ -10,7 +10,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         for k, label in [("led", "Panel LEDs"), ("eee", "Energy efficient Ethernet"),
                          ("igmp", "IGMP snooping"), ("drop", "Drop unknown multicast"),
                          ("loop", "Loop prevention"), ("storm", "Storm control")]:
-            if c.write_only or k in c.data and (k not in ("loop", "storm") or {"loop","storm","pps"} <= c.data.keys()):
+            if k in c.data and (k not in ("loop", "storm") or {"loop","storm","pps"} <= c.data.keys()):
                 items.append(Toggle(entry, k, label))
     async_add_entities(items)
 

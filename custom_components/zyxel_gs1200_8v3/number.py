@@ -5,11 +5,11 @@ from .entity import Base
 async def async_setup_entry(hass, entry, async_add_entities):
     c = entry.runtime_data
     items = []
-    if c.write_only or {"ingress", "egress"} <= c.data.keys():
+    if {"ingress", "egress"} <= c.data.keys():
         for p in sorted(c.client.allowed):
             for key in ("ingress", "egress"):
                 items.append(Limit(entry, key, key.title() + " limit", p))
-    if c.client.system and (c.write_only or {"loop", "storm", "pps"} <= c.data.keys()):
+    if c.client.system and ({"loop", "storm", "pps"} <= c.data.keys()):
         items.append(Limit(entry, "pps", "Storm threshold"))
     async_add_entities(items)
 

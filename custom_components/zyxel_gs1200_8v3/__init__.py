@@ -37,11 +37,11 @@ def restore(snapshot):
 
 class Coordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry, context):
-        self.write_only = entry.options.get("write_only", True)
+        self.periodic = entry.options.get("update_periodically", False)
         self.store = snapshot_store(hass, entry)
         self.observed_at = None
         super().__init__(hass, logging.getLogger(__name__), name=DOMAIN,
-                         config_entry=entry, update_interval=None if self.write_only else timedelta(seconds=90))
+                         config_entry=entry, update_interval=timedelta(seconds=90) if self.periodic else None)
         self.cfg = {**entry.data, **entry.options}
         self.client = Client(self.cfg, context)
         self.lock = asyncio.Lock()
@@ -62,12 +62,6 @@ class Coordinator(DataUpdateCoordinator):
             logging.getLogger(__name__).exception("Could not save local state")
 
     async def _async_update_data(self):
-        if self.write_only:
-            if self.data is not None:
-                return self.data
-            snapshot = await self.store.async_load()
-            self.observed_at = snapshot.get("time") if snapshot else None
-            return restore(snapshot)
         try:
             async with self.lock:
                 async with self.client.session():
@@ -75,7 +69,17 @@ class Coordinator(DataUpdateCoordinator):
                 await self.remember(data)
                 return data
         except ERRORS as exc:
-            raise UpdateFailed(explain(exc, self.client.stage)) from exc
+            detail = explain(exc, self.client.stage)
+            if not self.periodic and self.data is None:
+                snapshot = await self.store.async_load()
+                if snapshot:
+                    logging.getLogger(__name__).warning(
+                        "Initial read failed (%s). Using cached readings from %s.",
+                        detail, snapshot["time"],
+                    )
+                    self.observed_at = snapshot["time"]
+                    return restore(snapshot)
+            raise UpdateFailed(detail) from exc
 
     async def write(self, key, value, port=None):
         async with self.lock:
@@ -87,7 +91,7 @@ class Coordinator(DataUpdateCoordinator):
                 self.async_set_updated_data(data)
             except ERRORS as exc:
                 detail = explain(exc, self.client.stage)
-                if self.write_only:
+                if not self.periodic:
                     # A failed write can be partial. Keep controls usable for recovery.
                     self.observed_at = None
                     self.async_set_updated_data(restore(None))

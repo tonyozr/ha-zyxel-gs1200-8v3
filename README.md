@@ -17,11 +17,11 @@ HTTPS certificate verification is enabled by default. For a self-signed certific
 
 ## Connection policy
 
-**Connect only when making changes** defaults to on for new and existing entries in 0.1.4. Setup, startup, reloading and entity refreshes use local data only. Credentials are checked on the first write. The integration reads live settings before changing them, verifies the result and attempts to log out. It never uses cached values to construct a write.
+**Update periodically (every 90 seconds)** is off by default, including after an upgrade. Enable it under **Configure** to poll the switch. This replaces the previous connection setting.
 
-Until a successful operation supplies data, readings show Unknown. The initial VLAN choices come from VLAN 1 and your configured native and tagged IDs. Once available, the latest readings are stored locally across restarts. Check the `last_observed` attribute for the time of the snapshot. External changes and link status can remain stale. After a failed write the integration clears the snapshot because the switch may have applied part of the change.
+The integration reads the switch once during setup, startup or reload. With periodic updates off, no recurring timer is scheduled. To request a fresh reading, run `homeassistant.update_entity` on a switch sensor. Changes always use live settings and include verification and logout.
 
-To restore live polling, open **Configure** and clear **Connect only when making changes**. This reads the switch immediately and every 90 seconds. Enabling the option again stops polling and retains the last snapshot.
+Readings can become stale between updates. Check the `last_observed` attribute for the snapshot time. If the initial read fails with polling off, the integration can restore previously saved readings. A failed write clears the snapshot because the switch may have applied part of the change.
 
 ## Enable port controls
 

@@ -50,7 +50,7 @@ class Options(config_entries.OptionsFlow):
                 return self.async_create_entry(title="", data=user_input)
         cfg = self.config_entry.options
         return self.async_show_form(step_id="init", errors=errors, data_schema=vol.Schema({
-            vol.Required("write_only", default=cfg.get("write_only", True)): bool,
+            vol.Required("update_periodically", default=cfg.get("update_periodically", False)): bool,
             vol.Required("ports", default=cfg.get("ports", [])): selector.SelectSelector(
                 {"multiple": True, "options": list(map(str, PORTS))}),
             vol.Required("native", default=cfg.get("native", 1)): vol.All(

@@ -55,8 +55,12 @@ class Policy(unittest.IsolatedAsyncioTestCase):
         c = self.coordinator()
         self.assertIsNone(c.update_interval)
         c.data = await c._async_update_data()
+        c.client.read.assert_awaited_once()
+        c.client.session.assert_called_once()
+        c.client.reset_mock()
         self.assertEqual(await c._async_update_data(), {"identity": {}})
-        c.client.session.assert_not_called()
+        c.client.read.assert_awaited_once()
+        c.client.reset_mock()
         await c.write("profile", (20, set()), 3)
         c.client.session.assert_called_once()
         c.client.read.assert_awaited_once()
@@ -64,9 +68,10 @@ class Policy(unittest.IsolatedAsyncioTestCase):
         saved = self.store.async_save.await_args.args[0]
         self.store.async_load.return_value = json.loads(json.dumps(saved))
         after = self.coordinator()
+        after.client.read.side_effect = TimeoutError()
         self.assertEqual((await after._async_update_data())["pvid"][3], 20)
         self.assertIsNotNone(after.observed_at)
-        after.client.session.assert_not_called()
+        after.client.session.assert_called_once()
 
     async def test_failed_write_does_not_poll(self):
         c = self.coordinator()
@@ -74,12 +79,22 @@ class Policy(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await c.write("enabled", 1, 3)
         self.store.async_remove.assert_awaited_once()
-        self.assertEqual(await c._async_update_data(), {"identity": {}})
+        self.assertEqual(c.data, {"identity": {}})
         c.client.session.assert_called_once()
 
     async def test_opt_in_polling(self):
-        self.entry.options = {"write_only": False}
+        self.entry.options = {"update_periodically": True}
         c = self.coordinator()
         self.assertEqual(c.update_interval.total_seconds(), 90)
         await c._async_update_data()
         c.client.read.assert_awaited_once()
+
+    async def test_old_option_does_not_enable_a_timer(self):
+        for options in ({}, {"write_only": True}, {"write_only": False},
+                        {"update_periodically": False}):
+            self.entry.options = options
+            c = self.coordinator()
+            self.assertIsNone(c.update_interval)
+            await c._async_update_data()
+            c.client.read.assert_awaited_once()
+            self.store.async_load.assert_not_called()

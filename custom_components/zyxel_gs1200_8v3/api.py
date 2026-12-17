@@ -1,4 +1,7 @@
 """Local GS1200-8v3 web protocol. Serialize whole transactions in HA."""
+import asyncio
+import errno
+import logging
 import hashlib
 import socket
 import re
@@ -138,6 +141,18 @@ class Client:
 
     async def request(self, path, body=None, plain=False):
         self.stage = path.split("?")[0]
+        # Give the embedded HTTPS listener time to release the previous socket.
+        for delay in (0.12, 0.6, 1.5):
+            await asyncio.sleep(delay)
+            try:
+                return await self._exchange(path, body, plain)
+            except aiohttp.ClientConnectorError as exc:
+                # A refused TCP connect cannot have delivered an HTTP request.
+                # Never replay a disconnect, timeout, or ambiguous CGI response.
+                if exc.os_error.errno != errno.ECONNREFUSED or delay == 1.5:
+                    raise
+
+    async def _exchange(self, path, body, plain):
         headers = {
             "Origin": self.base[:-1],
             "Accept-Encoding": "identity",
@@ -226,8 +241,13 @@ class Client:
                 stage = self.stage
                 cookies = self.cookie_header("zlogout.cgi")
                 if confirmed or (allowed == "1" and cookies):
-                    with suppress(Error, aiohttp.ClientError, TimeoutError, OSError):
+                    try:
                         await self.request("zlogout.cgi", cookies + "\r\n", True)
+                    except (Error, aiohttp.ClientError, TimeoutError, OSError) as exc:
+                        logging.getLogger(__name__).warning(
+                            "Logout after %s failed (%s). Session may remain active until expiry.",
+                            stage, type(exc).__name__,
+                        )
                 self.jar.clear()
                 self.stage = stage
 

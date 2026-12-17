@@ -161,3 +161,26 @@ class Login(unittest.IsolatedAsyncioTestCase):
             msg = api.explain(err("secret"), "zlogin.html")
             self.assertIn(hint, msg)
             self.assertNotIn("secret", msg)
+
+
+class Transport(unittest.IsolatedAsyncioTestCase):
+    async def test_only_retry_refused_connections(self):
+        import errno
+        from unittest.mock import AsyncMock, patch
+        client = api.Client({"host": "example.invalid", "password": ""}, None)
+        refused = api.aiohttp.ClientConnectorError(None, OSError(errno.ECONNREFUSED, "refused"))
+        with patch.object(api.asyncio, "sleep", new_callable=AsyncMock):
+            client._exchange = AsyncMock(side_effect=[refused, "ok"])
+            self.assertEqual(await client.request("zlogout.cgi", "test", True), "ok")
+            self.assertEqual(client._exchange.await_count, 2)
+            client._exchange = AsyncMock(side_effect=refused)
+            with self.assertRaises(api.aiohttp.ClientConnectorError):
+                await client.request("zPort.html")
+            self.assertEqual(client._exchange.await_count, 3)
+            for error in (TimeoutError(), api.aiohttp.ServerDisconnectedError(),
+                          ConnectionResetError()):
+                client._exchange = AsyncMock(side_effect=error)
+                with self.assertRaises(type(error)):
+                    await client.request("zqvlanSet.cgi?action=mod")
+                self.assertEqual(client._exchange.await_count, 1)
+                self.assertEqual(client.stage, "zqvlanSet.cgi")

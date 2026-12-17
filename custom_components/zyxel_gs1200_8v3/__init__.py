@@ -10,7 +10,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.helpers.service import async_register_admin_service
 import logging
 
-from .api import Client, Error, check, tls
+from .api import Client, Error, explain, tls
 
 DOMAIN = "zyxel_gs1200_8v3"
 PLATFORMS = ["sensor", "switch", "select", "number"]
@@ -34,7 +34,7 @@ class Coordinator(DataUpdateCoordinator):
             async with self.lock, self.client.session():
                 return await self.client.read()
         except ERRORS as exc:
-            raise UpdateFailed(str(exc)) from exc
+            raise UpdateFailed(explain(exc, self.client.stage)) from exc
 
     async def write(self, key, value, port=None):
         async with self.lock:
@@ -44,8 +44,9 @@ class Coordinator(DataUpdateCoordinator):
                     data = await self.client.change(current, key, value, port)
                 self.async_set_updated_data(data)
             except ERRORS as exc:
-                self.async_set_update_error(UpdateFailed(str(exc)))
-                raise HomeAssistantError(f"{exc}. Verify port and VLAN state before retrying.") from exc
+                detail = explain(exc, self.client.stage)
+                self.async_set_update_error(UpdateFailed(detail))
+                raise HomeAssistantError(f"{detail}. Verify port and VLAN state before retrying.") from exc
 
 
 async def async_setup(hass, config):
